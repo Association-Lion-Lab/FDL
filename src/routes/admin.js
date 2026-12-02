@@ -1,6 +1,9 @@
 import { readFileSync } from 'node:fs';
+import { readFile, readdir, stat, statfs } from 'node:fs/promises';
+import { join } from 'node:path';
 
 import { createLink, hashToken } from '../accounts.js';
+import { LATEST_SCHEMA_VERSION, readSchemaVersion } from '../db.js';
 import { verifyTotp } from '../mfa.js';
 import { elevateSession, requireElevated } from '../sessions.js';
 import { html, raw, readBody, redirect } from '../web.js';
@@ -10,6 +13,30 @@ import { clientIp, field, form, tooMany } from './auth.js';
 const copyScript = readFileSync(new URL('../static/fdl-copy.js', import.meta.url));
 const ROLES = ['member', 'adherent', 'moderator', 'admin'];
 const STATES = { pending: 'en attente', used: 'utilisée', expired: 'expirée', revoked: 'révoquée' };
+const STARTED = new Date();
+const STALE_MS = 7 * 24 * 3600 * 1000;
+const bytes = (n) => {
+  const [value, unit] = n >= 1e9 ? [n / 1e9, 'Go'] : n >= 1e6 ? [n / 1e6, 'Mo'] : [n / 1e3, 'Ko'];
+  return `${value.toLocaleString('fr-FR', { maximumFractionDigits: value < 10 ? 1 : 0 })} ${unit}`;
+};
+
+// Newest first (names carry an ISO date); a backup is complete once its manifest is written (scripts/backup.js).
+async function listBackups(dir) {
+  const names = (await readdir(dir).catch(() => [])).filter((n) => n.startsWith('fdl-backup-')).sort().reverse().slice(0, 20);
+  return Promise.all(names.map(async (name) => {
+    const manifest = await readFile(join(dir, name, 'manifest.json'), 'utf8').then(JSON.parse).catch(() => null);
+    const complete = manifest?.format === 1 && !Number.isNaN(Date.parse(manifest.createdAt));
+    return { name, complete, createdAt: complete ? new Date(manifest.createdAt) : null, schemaVersion: manifest?.schemaVersion };
+  }));
+}
+
+// shortcut: one stat per photo, fine for a few thousand; keep a running total if the admin page slows down.
+async function photoUsage(dir) {
+  const names = await readdir(dir).catch(() => []);
+  const sizes = await Promise.all(names.map((n) => stat(join(dir, n)).then((s) => s.size, () => 0)));
+  return { count: names.length, size: sizes.reduce((a, b) => a + b, 0) };
+}
+
 const when = (date) => (date ? date.toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Europe/Paris' }) : '');
 
 // Only paths under /admin (or exactly /compte/securite), resolved so dot segments (also %2e) cannot
@@ -146,9 +173,40 @@ ${rows.map((r) => html`<tr><td>${r.slug}</td><td>${r.label}</td></tr>`)}
 <li><a href="/admin/comptes">Comptes</a></li>
 <li><a href="/admin/journal">Journal</a></li>
 <li><a href="/admin/univers">Univers</a></li>
+<li><a href="/admin/etat">État du service et sauvegardes</a></li>
 <li><a href="/moderation">Modération</a></li>
 </ul>
 <p><a href="/">Retour à l'accueil</a></p>`)),
+
+    'GET /admin/etat': staffOnly(async (request, response) => {
+      const [schema, backups, photos, disk] = await Promise.all([
+        readSchemaVersion(pool),
+        listBackups(join(config.dataDir, 'backups')),
+        photoUsage(join(config.dataDir, 'photos')),
+        statfs(config.dataDir).catch(() => null),
+      ]);
+      const last = backups.find((b) => b.complete);
+      const warning = !last ? 'Aucune sauvegarde complète dans le dossier de données.'
+        : Date.now() - last.createdAt > STALE_MS ? `La dernière sauvegarde complète date de plus de 7 jours (${when(last.createdAt)}).` : null;
+      show(response, 200, 'État du service', html`<h1>État du service</h1>
+<section class="panel">
+<h2>Service</h2>
+<p>Schéma de la base : ${schema} ${schema === LATEST_SCHEMA_VERSION ? '(à jour)' : `(attendu ${LATEST_SCHEMA_VERSION})`}</p>
+<p>En service depuis le ${when(STARTED)}</p>
+${disk && html`<p>Disque des données : ${bytes(disk.bavail * disk.bsize)} libres sur ${bytes(disk.blocks * disk.bsize)}</p>`}
+<p>Photos : ${photos.count} (${bytes(photos.size)})</p>
+</section>
+<section class="panel">
+<h2>Sauvegardes</h2>
+${warning && html`<p class="error" role="alert">${warning}</p>`}
+<p>Elles sont dans le dossier <code>backups</code> des données, sur ce serveur. Copiez-les ailleurs régulièrement : une sauvegarde restée sur le serveur ne protège pas de sa perte.</p>
+${backups.length ? html`<table>
+<tr><th>Sauvegarde</th><th>État</th><th>Schéma</th></tr>
+${backups.map((b) => html`<tr><td>${b.name}</td><td>${b.complete ? 'complète' : 'incomplète'}</td><td>${b.schemaVersion ?? ''}</td></tr>`)}
+</table>` : ''}
+</section>
+<p><a href="/admin">Retour à l'administration</a></p>`);
+    }),
 
     'GET /static/fdl-copy.js': (request, response) => {
       response.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'x-content-type-options': 'nosniff' });

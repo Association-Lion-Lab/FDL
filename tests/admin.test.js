@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -71,13 +71,47 @@ const roleOf = async (id) => (await pool.query('SELECT role FROM accounts WHERE 
 
 describe('admin access', () => {
   it('refuses members and moderators, serves a full admin', async () => {
-    const paths = ['/admin', '/admin/invitations', '/admin/comptes', '/admin/journal', '/admin/confirmation'];
+    const paths = ['/admin', '/admin/invitations', '/admin/comptes', '/admin/journal', '/admin/confirmation', '/admin/etat'];
     for (const role of ['member', 'moderator']) {
       const cookie = await login(await account(role));
       for (const path of paths) assert.equal((await get(path, cookie)).status, 403, `${role} ${path}`);
     }
     const cookie = await login(await account('admin'));
     for (const path of paths) assert.equal((await get(path, cookie)).status, 200, path);
+  });
+});
+
+describe('service status', () => {
+  const backup = async (name, manifest) => {
+    await mkdir(join(dataDir, 'backups', name, 'files'), { recursive: true });
+    if (manifest) await writeFile(join(dataDir, 'backups', name, 'manifest.json'), JSON.stringify({ format: 1, files: {}, ...manifest }));
+  };
+
+  it('says when there is no backup at all', async () => {
+    const text = await (await get('/admin/etat', await login(await account('admin')))).text();
+    assert.match(text, /Schéma de la base : \d+ \(à jour\)/);
+    assert.match(text, /Aucune sauvegarde complète/);
+  });
+
+  it('lists backups newest first, flags an incomplete one and a stale last backup, counts photos', async () => {
+    await backup('fdl-backup-2026-11-01T030000.000Z', { schemaVersion: 7, createdAt: '2026-11-01T03:00:00.000Z' });
+    await backup('fdl-backup-2026-11-02T030000.000Z', null);
+    await backup('pas-une-sauvegarde', null);
+    await mkdir(join(dataDir, 'photos'));
+    await writeFile(join(dataDir, 'photos', `${'a'.repeat(64)}.jpg`), Buffer.alloc(1500));
+    await writeFile(join(dataDir, 'photos', `${'b'.repeat(64)}.jpg`), Buffer.alloc(500));
+    const text = await (await get('/admin/etat', await login(await account('admin')))).text();
+    assert.match(text, /fdl-backup-2026-11-02T030000\.000Z<\/td><td>incomplète[\s\S]*fdl-backup-2026-11-01T030000\.000Z<\/td><td>complète/);
+    assert.doesNotMatch(text, /pas-une-sauvegarde/);
+    assert.match(text, /La dernière sauvegarde complète date de plus de 7 jours/);
+    assert.match(text, /Photos : 2 \(2 Ko\)/);
+  });
+
+  it('does not warn when the last complete backup is recent', async () => {
+    const now = new Date().toISOString();
+    await backup(`fdl-backup-${now.replaceAll(':', '')}`, { schemaVersion: 7, createdAt: now });
+    const text = await (await get('/admin/etat', await login(await account('admin')))).text();
+    assert.doesNotMatch(text, /Aucune sauvegarde complète|plus de 7 jours/);
   });
 });
 
